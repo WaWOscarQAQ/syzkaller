@@ -126,7 +126,7 @@ mdu_array_info_t {
 	size		int32[0:4096]
 	nr_disks	const[0, int32]
 # Each proc has only 4 member disks, so larger arrays can only run degraded (or not at all).
-	raid_disks	int32[0:4]
+	raid_disks	int32[0:5]
 	md_minor	const[0, int32]
 	not_persistent	bool32
 	utime		const[0, int32]
