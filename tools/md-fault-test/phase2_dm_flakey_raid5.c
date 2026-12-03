@@ -105,35 +105,46 @@ static void init_dm_ioctl(struct dm_ioctl* dm, size_t buf_size, const char* name
 
 static dev_t dm_create_flakey(const char* name, const char* params)
 {
-	uint8_t buf[4096];
-	struct dm_ioctl* dm = (struct dm_ioctl*)buf;
+	size_t buf_size = 4096;
+	struct dm_ioctl* dm = (struct dm_ioctl*)malloc(buf_size);
 
-	// 1. DM_DEV_CREATE
-	init_dm_ioctl(dm, sizeof(buf), name);
-	if (ioctl(dm_ctl_fd, DM_DEV_CREATE, dm) != 0)
+    if(!dm)
+        fail("malloc buffer");
+
+	// 创建 DM 设备
+	init_dm_ioctl(dm, buf_size, name);
+	if (ioctl(dm_ctl_fd, DM_DEV_CREATE, dm)) // 0 正常, -1 失败
 		die("ioctl DM_DEV_CREATE");
 	dev_t dev = (dev_t)dm->dev;
 
-	// 2. DM_TABLE_LOAD
-	init_dm_ioctl(dm, sizeof(buf), name);
-	dm->target_count = 1;
-	struct dm_target_spec* spec = (struct dm_target_spec*)(buf + dm->data_start);
+	// 创建 DM 表
+    // 首先进行清理，创建设备时带入了大量 dm 配置
+	init_dm_ioctl(dm, buf_size, name); 
+	dm->target_count = 1; // 一个映射规则: dm_flakey
+    // dm 首地址向后偏移 312 字节
+    // |  dm_ioctl 312  | dm_target_spec 40  | params + \0  |
+    //  ———————————————— ———————————————————— ——————————————
+	struct dm_target_spec* spec = (struct dm_target_spec*)(dm + 1); 
 	spec->sector_start = 0;
 	spec->length = RAMDISK_SECTORS;
 	spec->status = 0;
 	spec->next = 0;
 	strncpy(spec->target_type, "flakey", sizeof(spec->target_type) - 1);
+    // 跳过 target_spec
 	char* p = (char*)(spec + 1);
-	strncpy(p, params, sizeof(buf) - dm->data_start - sizeof(*spec) - 1);
-	if (ioctl(dm_ctl_fd, DM_TABLE_LOAD, dm) != 0)
+    // -1 为保证 最后留一个 \0
+	strncpy(p, params, buf_size - dm->data_start - sizeof(*spec) - 1);
+	if (ioctl(dm_ctl_fd, DM_TABLE_LOAD, dm))
 		die("ioctl DM_TABLE_LOAD (create)");
 
-	// 3. DM_DEV_SUSPEND (resume -> activate table)
-	init_dm_ioctl(dm, sizeof(buf), name);
+	// DM_DEV_SUSPEND ioctl 中，如果 flags 为 0 表示激活
+	init_dm_ioctl(dm, buf_size, name);
 	dm->flags = 0;
-	if (ioctl(dm_ctl_fd, DM_DEV_SUSPEND, dm) != 0)
+	if (ioctl(dm_ctl_fd, DM_DEV_SUSPEND, dm))
 		die("ioctl DM_DEV_SUSPEND (activate)");
 
+    // 释放 dm 数组
+	free(dm); 
 	return dev;
 }
 
@@ -747,10 +758,10 @@ static void run_case(enum test_mode mode, uint8_t* pat_a, uint8_t* pat_b, uint8_
 
 int main(int argc, char** argv)
 {
-	if (argc < 2) {
-		fprintf(stderr, "Usage: %s <ext4_60m_template.img>\n", argv[0]);
-		return 2;
-	}
+	// if (argc < 2) {
+	// 	fprintf(stderr, "Usage: %s <ext4_60m_template.img>\n", argv[0]);
+	// 	return 2;
+	// }
 	ext4_img_path = argv[1];
 
 	trace_marker_fd = open("/sys/kernel/tracing/trace_marker", O_WRONLY);
