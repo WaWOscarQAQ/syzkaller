@@ -79,15 +79,68 @@
 - `dev-ublkbx/ppl_sector`：启用 PPL 时日志区在成员盘上的起始扇区
 - `dev-ublkbx/ppl_size`：启用 PPL 时日志区在成员盘上的大小
 
+**逻辑到物理映射**：通过 `FS_IOC_FIEMAP` 和 RAID 逻辑到物理的扇区映射公式，实时算出当前文件数据块、校验块、MD 超级块、bitmap/PPL 落在的 `ublk` 盘数和精确 LBA 号：
+- 使用 `ioctl(fd, FS_IOC_FIEMAP, fm)`，内核返回`file_extent`：
+    - `fe_logical`：文件内部偏移
+    - `fe_physical`：在 /dev/md0 上的起始逻辑字节偏移
+    - `fe_length`：连续字节长度
+    - `fe_flags`：分配状态，过滤没有落盘或关联在 inode 中的无效目标
+- 使用 RAID5 映射公式进行计算：
+    - chunk 号和 chunk 内偏移：
+        - $\text{c\_idx} = \text{fe\_logical} \div \text{(c\_size / 512)}$
+        - $\text{c\_offset} = \text{fe\_logical} \% \text{(c\_size / 512)}$
+    - 计算条带编号和条带内数据编号，D 是磁盘数：
+        - $\text{s\_idx} = \text{c\_idx} \div \text{D}$
+        - $\text{s\_offset} = \text{c\_idx} \% \text{D}$，在条带的第几个 chunk 上
+    - 根据实际情况，计算校验盘槽位和数据盘槽位（这里有多种情况）
+    - 计算成员盘上的物理 LBA：
+        - $\text{member\_lba}=\text{s\_idx} \times \text{c\_size}​+\text{c\_offset}+\text{rdev.data\_offset}$
 
-- **逻辑到物理映射态**：通过 `FIEMAP` + RAID 几何公式（正如我们在 `phase3_ublk_raid5.c` 写的 `raid5_left_sym_map`），实时算出当前文件数据块、校验块、MD 超级块、bitmap/PPL 各自落在**哪块 `ublk` 盘的哪个精确 LBA**；
-   - **② 状态制导生成下一步动作 $a_t$（三类动作协同）**：
-     - **管理动作**：只生成在 $S_{t-1}$ 下合法的 ioctl/sysfs 转换（例如存在 `faulty` 盘时才优先采样 `HOT_REMOVE_DISK` / `HOT_ADD_DISK`；避免在已单盘降级的 RAID5 上无脑再踢一盘直接判死，类似 `fsfuzz` 的 Dead Gate）；
-     - **负载动作**：针对关键条带边界发起跨条带读写 / `fsync` / 缓存驱逐；
-     - **精准故障动作（`ublk` 执行）**：根据①算出的精确物理 LBA，在正在访问的数据扇区、正在 `reshape` 迁移的临界扇区、或超级块扇区上，精准注入**单扇区坏道（含回写自愈）、慢盘延迟（拉开异步线程竞态窗口）、或重算校验和的元数据变异**。
-   - **③ 单步反馈剪枝 + 多层 Bug 预言机（Oracle）**：
-     - 如果某步管理调用返回无意义的 `EINVAL`，当场回退剪枝；
-     - 每一步结算时同时运行**三层 Oracle**：
-       1. 内核崩溃/死锁检测（KASAN / Warning / Hung task）；
-       2. 应用层静默数据损坏检测（Silent Data Corruption，对比文件期望内容与错误传播语义）；
-       3. `ublk` 盘上元数据一致性检测（实时核对盘上超级块校验和、事件号与内核内存状态是否失步）。
+**② 状态制导生成下一步动作 $a_t$**：
+
+**管理动作**：只生成在 $S_{t-1}$ 下合法的 ioctl/sysfs 系统调用：
+
+- 根据  **①** 获得的转台生成合法系统调用：
+    - 健康态：可采样`SET_DISK_FAULTY`、触发 `check` / `repair`、设置 `want_replacement`、启动 `reshape`、切换 `rmw_level` 等；
+    - 存在坏盘时：优先采样 `HOT_REMOVE_DISK` 拔掉坏盘 → `HOT_ADD_DISK` 插入新盘触发 `recover` 重建；
+    - 后台同步进行中：可采样 `frozen`（暂停重建）、调整同步速率、或并发触发替换/停阵。
+- 为系统调用加上终点：
+    - 终止对马上到达容错上限的盘进行新的磁盘破坏；
+    - 当一个盘已经显示 broken，就说明当前探索路径已经到达终点，之后不会再次从这条路径继续探索
+
+**负载动作**：主要通过上层文件读写的方式探索 RAID 变化状态：
+
+- 部分条带写：只对条带或者 chunk 读写一部分。内核没法直接覆盖整条带，必须走 RMW 或 RCW，先读出旧数据/旧校验，再 算出新校验并写回。
+- 跨 chunk / 条带读写：让一次 I/O 故意横跨 chunk 或条带，同时命中不同成员盘上的数据块和校验块，尝试触发多 `stripe_head` 并发锁竞争和边界计算错误。
+- 使用 `fsync` 强制把强制 fs 把脏数据页、日志、inode 元数据写入块层。同时触发 MD 超级块同步和 RAID5 日志落盘。
+- 绕过 VFS_cache：
+    - 写文件时使用`O_DIRECT`绕过页缓存与预读
+    - 读之前执行`sync()`，写入 `/proc/sys/vm/drop_caches = 3`，清空残留页缓存及 fs 元数据缓存。
+- 绕过 `strip_cache`：
+    - 将 `/sys/block/mdx/md/stripe_cache_size` 缩至最小值 17，释放大部分旧条带缓存；
+    - 向独立临时文件执行足够长度的 O_DIRECT 写入并 fsync；
+    - 最后恢复 `stripe_cache_size` 为默认值，并再次清页缓存，确保后续读请求 100% 落到底层 ublk 目标 LBA。
+
+**故障动作（`ublk` 执行）**：根据①算出的精确物理 LBA，精准注入故障：
+
+- 破坏单扇区：ublk 根据之前的 io 信息收集，对某个单独的磁盘扇区返回 -EIO，其他扇区正常；
+- 慢盘读取：ublk 在收到磁盘读取请求之后，进行一定时间的时延再返回。
+- 元数据破坏：ublk 截获超级块或 PPL 所在 LBA 的读写，按语义定向篡改关键字段，然后重新计算并写回合法校验和：
+  - 改小某盘的 events 事件号；
+  - 篡改 raid_disk 槽位号、reshape_position 或 recovery_cp 断点位置；
+  - 篡改 badblocks 表中的扇区范围或重叠区间；
+  
+三个步骤结合步骤是：首先进行故障动作，对选定盘进行标注；之后触发负载动作输入文件读写；趁着还在故障恢复期进行触发管理动作。
+
+
+
+
+  
+
+  
+- **③ 单步反馈剪枝 + 多层 Bug 预言机（Oracle）**：
+    - 如果某步管理调用返回无意义的 `EINVAL`，当场回退剪枝；
+    - 每一步结算时同时运行**三层 Oracle**：
+    1. 内核崩溃/死锁检测（KASAN / Warning / Hung task）；
+    2. 应用层静默数据损坏检测（Silent Data Corruption，对比文件期望内容与错误传播语义）；
+    3. `ublk` 盘上元数据一致性检测（实时核对盘上超级块校验和、事件号与内核内存状态是否失步）。
